@@ -57,3 +57,5 @@
 (straight-use-package 'org-roam)
 
 (straight-use-package 'org-roam-ui)
+
+(package! multiple-cursors)

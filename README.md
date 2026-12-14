@@ -1,1 +1,67 @@
 # dotfiles
+
+Personal configuration. Absolute paths that identify a specific machine are
+redacted here (look for `""` and `REDACTED`) — fill them in locally.
+
+| Path | What it is |
+|---|---|
+| `doom/` | Doom Emacs config (`init.el`, `config.el`, `packages.el`, `custom.el`) |
+| `roam/` | `roam` — a shell CLI for org-roam |
+| `ghostty/` | Ghostty terminal config |
+| `Latex/` | LaTeX templates and `commands.sty` |
+| `Raycast Commands/` | Raycast script commands |
+| `Wallpapers/` | Desktop wallpapers |
+| `karabiner.json` | Karabiner-Elements keymap |
+
+## roam
+
+A shell front-end for [org-roam](https://www.orgroam.com/), so the whole
+note-graph workflow is usable without touching Emacs.
+
+```
+roam ui                        open the graph in your browser (Ctrl-C to stop)
+roam adopt [--dry-run]         give every note an ID so it appears in the graph
+roam sync [--full]             update the note database
+roam add <file.org> [title]    move a note into the notes folder and register it
+roam new <title>               create an empty note
+roam pdf <file.pdf> [title]    create a note that links to a PDF
+roam pdf --find <words>        ...searching your PDFs by name instead
+roam find <query>              list notes whose title matches
+roam tags                      list every tag in use
+roam link <from> <to>          add a link from one note to another
+roam edit <query>              open a note in your running Emacs
+roam doctor                    check that everything works
+```
+
+`roam ui` runs the real [org-roam-ui](https://github.com/org-roam/org-roam-ui)
+behind a headless `emacs --daemon`, waits for the server, opens a browser, and
+tears everything down on Ctrl-C. It uses its own server name, so it never
+collides with an Emacs session you already have open.
+
+PDFs are linked where they already live — `roam pdf` never moves or copies one.
+
+### Install
+
+```sh
+cp roam/roam ~/.local/bin/roam && chmod +x ~/.local/bin/roam
+mkdir -p ~/.config/roam
+cp roam/init.el roam/lib.el ~/.config/roam/
+cp roam/local.sh.example ~/.config/roam/local.sh
+$EDITOR ~/.config/roam/local.sh     # set the paths for this machine
+roam doctor
+```
+
+`~/.config/roam/local.sh` is the only file holding machine-specific paths, and
+it is deliberately not tracked here. The `roam` script sources it and exports
+the values; `init.el` reads them from the environment.
+
+### Notes
+
+- org-roam only creates a *node* for a file that has a file-level `:ID:`. A
+  folder of ID-less `.org` files indexes as zero nodes and graphs as nothing —
+  `roam adopt` is what fixes that.
+- Requires `fd`, `sqlite3`, `curl`, `lsof`; `fzf` is optional but makes
+  `roam pdf --find` much nicer.
+- If your notes sit in a cloud-sync folder that keeps files online-only,
+  `roam sync` detects the placeholders with `stat` and skips them rather than
+  hanging on an unreadable file. It prints which ones and how to fix it.

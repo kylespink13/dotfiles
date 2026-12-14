@@ -1,0 +1,26 @@
+# local.sh.example -- template for ~/.config/roam/local.sh
+#
+# Copy this to ~/.config/roam/local.sh and fill in the paths for your machine.
+# That file is intentionally not tracked here: it holds absolute paths that
+# identify a particular machine and account.
+#
+# It is the single source of truth. The `roam` script sources it and exports
+# these values, and roam/init.el reads them back out of the environment.
+
+# Where your notes live. This becomes org-roam-directory.
+ROAM_DIR="$HOME/org"
+
+# Where `roam pdf --find` searches for PDFs.
+ROAM_PDF_DIR="$HOME/Documents"
+
+# The org-roam database. Pointing this at Doom's own database means the shell
+# and the editor share one graph.
+ROAM_DB="$HOME/.emacs.d/.local/cache/org-roam.db"
+
+# Doom's straight build directory, which supplies org-roam and org-roam-ui.
+# The version suffix must match your Emacs version.
+ROAM_STRAIGHT="$HOME/.emacs.d/.local/straight/build-29.4"
+
+# The real Emacs binary. This must be the actual executable, not a shell alias:
+# a common alias is `emacs` -> `emacsclient -c -a emacs`, which has no --batch.
+ROAM_EMACS=/opt/homebrew/bin/emacs

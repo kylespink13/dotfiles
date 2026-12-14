@@ -1,0 +1,611 @@
+#!/usr/bin/env bash
+# roam -- org-roam from the shell, no Emacs knowledge required.
+#
+# Companion files:
+#   ~/.config/roam/init.el   isolated Emacs environment (vault path, db, safety)
+#   ~/.config/roam/lib.el    elisp entry points
+#   ~/.local/state/roam/     logs, lock, skipped-file list
+#
+# Run `roam doctor` if anything misbehaves.
+
+set -uo pipefail
+
+CONF="$HOME/.config/roam"
+INIT="$CONF/init.el"
+LIB="$CONF/lib.el"
+LOCAL="$CONF/local.sh"
+STATE="$HOME/.local/state/roam"
+
+# Machine-specific paths live in local.sh, which is not in version control.
+# This script is the single source of truth for them: it sources that file and
+# exports the values, and init.el reads them back out of the environment.
+if [[ ! -f "$LOCAL" ]]; then
+  printf 'roam: missing %s\n' "$LOCAL" >&2
+  printf '      Copy local.sh.example from your dotfiles repo to that path and\n' >&2
+  printf '      set the paths for this machine.\n' >&2
+  exit 1
+fi
+# shellcheck source=/dev/null
+. "$LOCAL"
+
+: "${ROAM_DIR:?roam: ROAM_DIR is not set in $LOCAL}"
+: "${ROAM_PDF_DIR:=$HOME}"
+: "${ROAM_DB:=$HOME/.emacs.d/.local/cache/org-roam.db}"
+: "${ROAM_STRAIGHT:?roam: ROAM_STRAIGHT is not set in $LOCAL}"
+: "${ROAM_EMACS:=/opt/homebrew/bin/emacs}"
+
+ROAMDIR="${ROAM_DIR%/}"
+ONEDRIVE="$ROAM_PDF_DIR"
+DB="$ROAM_DB"
+STRAIGHT="$ROAM_STRAIGHT"
+
+# NEVER plain `emacs`: ~/.zshrc aliases it to `emacsclient -c -a emacs`, which
+# does not understand --batch.  local.sh names the real binary.
+EMACS="$ROAM_EMACS"
+EMACSCLIENT="$(dirname "$EMACS")/emacsclient"
+
+export ROAM_DIR ROAM_PDF_DIR ROAM_DB ROAM_STRAIGHT
+
+UI_SOCK=roam-ui
+UI_HTTP=35901
+UI_WS=35903          # hardcoded at org-roam-ui.el:187 -- not configurable
+
+mkdir -p "$STATE"
+
+# ---------------------------------------------------------------- output ----
+
+if [[ -t 2 ]]; then
+  C_DIM=$'\033[2m'; C_B=$'\033[1m'; C_R=$'\033[31m'; C_Y=$'\033[33m'
+  C_G=$'\033[32m'; C_0=$'\033[0m'
+else
+  C_DIM=''; C_B=''; C_R=''; C_Y=''; C_G=''; C_0=''
+fi
+
+info() { printf '  %s\n' "$*" >&2; }
+step() { printf '  %s▸%s %s\n' "$C_DIM" "$C_0" "$*" >&2; }
+warn() { printf '  %s!%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
+die()  { printf '%sroam:%s %s\n' "$C_R" "$C_0" "$*" >&2; exit 1; }
+
+# ------------------------------------------------------------- utilities ----
+
+# Run elisp in the isolated environment.  Stdout is ours; Emacs' own chatter
+# goes to stderr and is filtered.
+el() {
+  "$EMACS" -Q --batch -l "$INIT" -l "$LIB" --eval "$1" \
+    2> >(grep -vE "Source file .* newer than byte-compiled|'epa-file' disabled|‘epa-file’ disabled|Could not read .?org-id-locations" >&2)
+}
+
+need() { command -v "$1" >/dev/null 2>&1 || die "'$1' is required but not installed."; }
+
+abspath() {
+  local p="$1"
+  [[ -e "$p" ]] || return 1
+  if [[ -d "$p" ]]; then (cd "$p" && pwd)
+  else (cd "$(dirname "$p")" && printf '%s/%s\n' "$PWD" "$(basename "$p")"); fi
+}
+
+# Google Drive cloud-only files block in UNINTERRUPTIBLE I/O when read -- even
+# `timeout` cannot kill the reader.  stat(2) is pure metadata and always
+# answers instantly, so block count is the only safe way to ask "can I read
+# this?".  Zero allocated blocks == cloud-only placeholder.
+materialized() { [[ "$(stat -f %b "$1" 2>/dev/null || echo 0)" -gt 0 ]]; }
+
+require_materialized() {
+  materialized "$1" && return 0
+  die "that note is stored only in the cloud, so it cannot be read:
+     $(basename "$1")
+     Right-click the 'Emacs Org Mode' folder in Finder -> Google Drive ->
+     'Available offline', wait for it to download, then try again."
+}
+
+# Strip emacsql's prin1 quoting: it stores strings with literal double quotes.
+unq() { sed -e 's/^"//' -e 's/"$//' -e 's/\\"/"/g'; }
+
+db_nodes() { sqlite3 "$DB" 'select count(*) from nodes;' 2>/dev/null || echo 0; }
+
+# Atomic lock.  macOS has no flock(1); mkdir is atomic everywhere.
+# LOCK is global on purpose -- an EXIT trap fires after the function that set
+# it has returned, so a `local` would already be out of scope.
+LOCK="$STATE/sync.lock"
+take_lock() {
+  if ! mkdir "$LOCK" 2>/dev/null; then
+    local owner; owner=$(cat "$LOCK/pid" 2>/dev/null || echo '?')
+    if [[ "$owner" != '?' ]] && kill -0 "$owner" 2>/dev/null; then
+      die "another 'roam sync' is already running (pid $owner)."
+    fi
+    warn "clearing a stale lock left by pid $owner"
+    rm -rf "$LOCK"
+    mkdir "$LOCK" 2>/dev/null || die "could not take the sync lock."
+  fi
+  echo $$ >"$LOCK/pid"
+  trap 'rm -rf "$LOCK"' EXIT
+}
+
+# Write $STATE/readable.txt and $STATE/skipped.txt by classifying every .org
+# in the vault.  Echoes "<total> <readable> <skipped>".
+classify() {
+  local all="$STATE/all.txt" ok="$STATE/readable.txt" skip="$STATE/skipped.txt"
+  fd -e org --type f . "$ROAMDIR" >"$all" || die "could not list $ROAMDIR"
+  : >"$ok"; : >"$skip"
+  local f
+  while IFS= read -r f; do
+    if materialized "$f"; then printf '%s\n' "$f" >>"$ok"
+    else printf '%s\n' "$f" >>"$skip"; fi
+  done <"$all"
+  printf '%s %s %s' \
+    "$(wc -l <"$all" | tr -d ' ')" "$(wc -l <"$ok" | tr -d ' ')" "$(wc -l <"$skip" | tr -d ' ')"
+}
+
+cloud_warning() {
+  local n="$1"
+  (( n > 0 )) || return 0
+  info ""
+  warn "$n note(s) are stored only in Google Drive's cloud and were skipped."
+  info "  They are listed in $STATE/skipped.txt"
+  info "  To include them: right-click the ${C_B}Emacs Org Mode${C_0} folder in Finder ->"
+  info "  Google Drive -> ${C_B}Available offline${C_0}, wait for the download, then re-run."
+  info "  (That downloads the files you already have -- it does not make copies.)"
+}
+
+need_db() {
+  [[ -f "$DB" ]] || die "no database yet -- run 'roam sync' first."
+  [[ "$(db_nodes)" -gt 0 ]] || die "the database is empty -- run 'roam sync' first."
+}
+
+# --------------------------------------------------------------- roam ui ----
+
+ui_alive() { "$EMACSCLIENT" -s "$UI_SOCK" --eval t >/dev/null 2>&1; }
+ui_pid()   { "$EMACSCLIENT" -s "$UI_SOCK" --eval '(emacs-pid)' 2>/dev/null | tr -d '\r"'; }
+ui_sockdir() { printf '%semacs%s' "${TMPDIR:-/tmp/}" "$(id -u)"; }
+
+ui_stop() {
+  trap - INT TERM EXIT
+  printf '\n' >&2
+  step "stopping..."
+  local pid; pid=$(ui_pid)
+  # The mode's off-branch (org-roam-ui.el:196) calls websocket-server-close
+  # unconditionally, which errors if the server was never created.  Guard it.
+  "$EMACSCLIENT" -s "$UI_SOCK" --eval \
+    '(progn (ignore-errors (when (and (boundp (quote org-roam-ui-ws-server))
+                                      org-roam-ui-ws-server)
+                             (org-roam-ui-mode -1)))
+            (ignore-errors (httpd-stop))
+            (kill-emacs 0))' >/dev/null 2>&1
+  if [[ -n "$pid" ]]; then
+    local i
+    for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+    kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null
+    sleep 0.5
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+  fi
+  info "stopped."
+}
+
+cmd_ui() {
+  need curl; need lsof
+  local open_browser=1
+  [[ "${1:-}" == "--no-browser" ]] && open_browser=0
+
+  # Already running?  Just point the browser at it again.
+  if ui_alive; then
+    info "org-roam-ui is already running at http://localhost:$UI_HTTP"
+    (( open_browser )) && open "http://localhost:$UI_HTTP"
+    return 0
+  fi
+
+  # A killed daemon leaves its socket file behind; emacsclient would then try
+  # to connect to nothing.
+  local sock; sock="$(ui_sockdir)/$UI_SOCK"
+  [[ -S "$sock" ]] && rm -f "$sock"
+
+  local p
+  for p in "$UI_HTTP" "$UI_WS"; do
+    if lsof -ti "tcp:$p" >/dev/null 2>&1; then
+      die "port $p is already in use by pid $(lsof -ti "tcp:$p" | tr '\n' ' ').
+     org-roam-ui hardcodes ports $UI_HTTP and $UI_WS, so only one graph can run
+     at a time.  If it is open inside your Emacs window, turn it off there
+     with  M-x org-roam-ui-mode  and try again."
+    fi
+  done
+
+  local n; n=$(db_nodes)
+  (( n == 0 )) && warn "the database has 0 notes -- run 'roam sync' first, or the graph will be empty."
+
+  step "starting org-roam-ui..."
+  "$EMACS" -Q --daemon="$UI_SOCK" -l "$INIT" -l "$LIB" \
+    >"$STATE/ui.log" 2>&1 || die "Emacs failed to start. See $STATE/ui.log"
+
+  local i
+  for i in $(seq 1 50); do ui_alive && break; sleep 0.2; done
+  ui_alive || die "Emacs started but never answered. See $STATE/ui.log"
+
+  # On Ctrl-C we tear down and report success -- stopping the viewer is the
+  # normal way to finish, not a failure.  The bare EXIT trap stays non-exiting
+  # so that a `die` further down still propagates its own status.
+  trap 'ui_stop; exit 0' INT TERM
+  trap ui_stop EXIT
+
+  # org-roam-ui.el:183 only setq-local's httpd-port, so set it globally first.
+  "$EMACSCLIENT" -s "$UI_SOCK" --eval \
+    '(progn (require (quote org-roam-ui))
+            (setq httpd-port org-roam-ui-port)
+            (org-roam-ui-mode 1)
+            (if org-roam-ui-mode "on" "off"))' >>"$STATE/ui.log" 2>&1 \
+    || die "could not start org-roam-ui. See $STATE/ui.log"
+
+  step "waiting for the server..."
+  local ready=0
+  for i in $(seq 1 60); do
+    if curl -sf -o /dev/null "http://127.0.0.1:$UI_HTTP/" \
+       && lsof -ti "tcp:$UI_WS" >/dev/null 2>&1; then ready=1; break; fi
+    sleep 0.25
+  done
+  (( ready )) || die "the server did not come up. See $STATE/ui.log"
+
+  info "${C_B}http://localhost:$UI_HTTP${C_0}  ($n notes)"
+  (( open_browser )) && open "http://localhost:$UI_HTTP"
+  info "Press Ctrl-C to stop."
+
+  local pid; pid=$(ui_pid)
+  while kill -0 "$pid" 2>/dev/null; do sleep 1; done
+}
+
+# ------------------------------------------------------------- roam sync ----
+
+cmd_sync() {
+  need fd
+  local full=0
+  [[ "${1:-}" == "--full" || "${1:-}" == "-f" ]] && full=1
+
+  take_lock
+
+  # The shipped database indexed ~/school-notes, a directory that no longer
+  # exists: 171 file rows, 0 nodes.  Detect that and rebuild rather than trying
+  # to reconcile it.
+  if [[ -f "$DB" ]] && (( ! full )); then
+    local nodes stale
+    nodes=$(db_nodes)
+    stale=$(sqlite3 "$DB" \
+      "select count(*) from files where file not like '\"$ROAMDIR%';" 2>/dev/null || echo 0)
+    if [[ "$nodes" -eq 0 && "$stale" -gt 0 ]]; then
+      warn "the database refers to a folder that no longer exists -- rebuilding from scratch."
+      full=1
+    fi
+  fi
+
+  step "listing notes..."
+  local n_all n_ok n_skip
+  read -r n_all n_ok n_skip <<<"$(classify)"
+  info "$n_all notes found, $n_ok readable, $n_skip cloud-only"
+
+  step "indexing$( (( full )) && printf ' (full rebuild)')..."
+  local count
+  count=$(ROAM_LIST="$STATE/readable.txt" el \
+    "(roam/sync (getenv \"ROAM_LIST\") $( ((full)) && echo "'force" || echo nil ))") \
+    || die "indexing failed."
+  count="${count:-0}"
+  info "${C_B}${count} notes indexed${C_0}"
+
+  # org-roam only makes a node out of a file that carries a file-level :ID:.
+  # Indexing files without one yields rows in `files' and nothing in `nodes',
+  # i.e. an empty graph -- which looks like a broken tool rather than a vault
+  # that has not been enrolled yet.
+  if [[ "$count" -eq 0 && "$n_ok" -gt 0 ]]; then
+    info ""
+    warn "none of your notes have an ID yet, so the graph would be empty."
+    info "  Run ${C_B}roam adopt${C_0} to give each note an ID (a 3-line header)."
+  fi
+
+  cloud_warning "$n_skip"
+}
+
+# ----------------------------------------------------------- roam adopt -----
+
+cmd_adopt() {
+  need fd
+  local assume_yes=0 dry=0 a
+  for a in "$@"; do
+    case "$a" in
+      -y|--yes) assume_yes=1 ;;
+      -n|--dry-run) dry=1 ;;
+      *) die "roam adopt: unknown option '$a'" ;;
+    esac
+  done
+
+  step "listing notes..."
+  local n_all n_ok n_skip
+  read -r n_all n_ok n_skip <<<"$(classify)"
+
+  local res changed total failed
+  res=$(ROAM_LIST="$STATE/readable.txt" el '(roam/adopt (getenv "ROAM_LIST") t)') \
+    || die "could not inspect your notes."
+  read -r changed total failed <<<"$res"
+
+  if [[ "$changed" -eq 0 ]]; then
+    info "all $total readable notes already have an ID -- nothing to do."
+    cloud_warning "$n_skip"
+    return 0
+  fi
+
+  info "$changed of $total readable notes need an ID."
+  if (( dry )); then
+    info "(dry run -- nothing was changed)"
+    cloud_warning "$n_skip"
+    return 0
+  fi
+
+  if (( ! assume_yes )); then
+    info ""
+    info "This edits those files in place, adding a header like:"
+    info "    ${C_DIM}:PROPERTIES:${C_0}"
+    info "    ${C_DIM}:ID:       A1B2C3D4-...${C_0}"
+    info "    ${C_DIM}:END:${C_0}"
+    info "    ${C_DIM}#+title: <the file's name>${C_0}"
+    info "Existing content is untouched and nothing is moved or copied."
+    printf '  Proceed? [y/N] ' >&2
+    local reply; read -r reply </dev/tty || die "cancelled."
+    [[ "$reply" =~ ^[Yy] ]] || die "cancelled."
+  fi
+
+  take_lock
+  step "adding IDs..."
+  res=$(ROAM_LIST="$STATE/readable.txt" el '(roam/adopt (getenv "ROAM_LIST"))') \
+    || die "failed while adding IDs."
+  read -r changed total failed <<<"$res"
+  info "$changed note(s) updated$( [[ "$failed" -gt 0 ]] && printf ', %s failed' "$failed")"
+
+  step "indexing..."
+  local count
+  count=$(ROAM_LIST="$STATE/readable.txt" el "(roam/sync (getenv \"ROAM_LIST\") 'force)") \
+    || die "indexing failed."
+  info "${C_B}${count:-0} notes indexed${C_0}"
+  cloud_warning "$n_skip"
+}
+
+# -------------------------------------------------------- roam add / new ----
+
+cmd_add() {
+  local src="${1:-}"; local title="${2:-}"
+  [[ -n "$src" ]] || die "usage: roam add <file.org> [title]"
+  src=$(abspath "$src") || die "no such file: $1"
+  [[ -f "$src" ]] || die "not a file: $src"
+  [[ "$src" == *.org ]] || die "not an .org file: $src"
+  case "$src" in
+    *.gpg|*.age) die "encrypted notes are not supported." ;;
+  esac
+  require_materialized "$src"
+
+  local dest="$ROAMDIR/$(basename "$src")"
+  if [[ "$src" != "$dest" ]]; then
+    if [[ -e "$dest" ]]; then
+      local stem base i=2
+      base=$(basename "$src" .org)
+      while [[ -e "$ROAMDIR/$base ($i).org" ]]; do i=$((i+1)); done
+      dest="$ROAMDIR/$base ($i).org"
+      warn "a note named '$(basename "$src")' already exists; saving as '$(basename "$dest")'."
+    fi
+    mv -n "$src" "$dest" || die "could not move the file into the notes folder."
+    step "moved into $ROAMDIR"
+  else
+    step "already in the notes folder"
+  fi
+
+  ROAM_FILE="$dest" ROAM_TITLE="$title" el \
+    '(roam/ensure-node (roam/env "ROAM_FILE") (roam/env "ROAM_TITLE"))' \
+    || die "could not register the note."
+}
+
+cmd_new() {
+  local title="${*:-}"
+  [[ -n "$title" ]] || die "usage: roam new <title>"
+  ROAM_TITLE="$title" el '(roam/new-note (getenv "ROAM_TITLE"))' \
+    || die "could not create the note."
+}
+
+# ------------------------------------------------------------- roam pdf -----
+
+cmd_pdf() {
+  local pdf="" title=""
+  if [[ "${1:-}" == "--find" || "${1:-}" == "-f" ]]; then
+    shift
+    need fd
+    local query="$*"
+    [[ -d "$ONEDRIVE" ]] || die "OneDrive folder not found: $ONEDRIVE"
+    local list; list=$(fd -e pdf --type f . "$ONEDRIVE" 2>/dev/null)
+    [[ -n "$list" ]] || die "no PDFs found under $ONEDRIVE"
+
+    if [[ -t 0 && -t 1 ]] && command -v fzf >/dev/null 2>&1; then
+      # --with-nth trims the long cloud-storage prefix down to
+      # <term>/<course>/<file>.pdf, which is the part worth reading.
+      pdf=$(printf '%s\n' "$list" \
+            | fzf --query="$query" --select-1 --exit-0 \
+                  --height=40% --reverse --delimiter=/ --with-nth=-3,-2,-1 \
+                  --prompt='pdf> ')
+      [[ -n "$pdf" ]] || die "nothing selected."
+    else
+      # Numbered fallback for pipes and for a missing fzf.
+      local matches; matches=$(printf '%s\n' "$list" | grep -i -- "$query" | head -40)
+      [[ -n "$matches" ]] || die "no PDF matching '$query'."
+      local -a arr=(); while IFS= read -r l; do arr+=("$l"); done <<<"$matches"
+      if (( ${#arr[@]} == 1 )); then
+        pdf="${arr[0]}"
+      else
+        local i=1 l
+        for l in "${arr[@]}"; do
+          printf '%3d) %s\n' "$i" "$(printf '%s' "$l" | rev | cut -d/ -f1-3 | rev)" >&2
+          i=$((i+1))
+        done
+        printf 'pick [1-%d]: ' "${#arr[@]}" >&2
+        local pick; read -r pick </dev/tty || die "no selection."
+        [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#arr[@]} )) \
+          || die "invalid selection."
+        pdf="${arr[$((pick-1))]}"
+      fi
+    fi
+  else
+    pdf="${1:-}"
+    [[ -n "$pdf" ]] || die "usage: roam pdf <file.pdf> [title]
+       or: roam pdf --find <search words>"
+    shift
+    title="${1:-}"
+  fi
+
+  pdf=$(abspath "$pdf") || die "no such PDF: $pdf"
+  [[ -f "$pdf" ]] || die "not a file: $pdf"
+
+  # The PDF is linked where it lives.  Nothing is moved and nothing is copied.
+  ROAM_PDF="$pdf" ROAM_TITLE="$title" el \
+    '(roam/pdf-note (roam/env "ROAM_PDF") (roam/env "ROAM_TITLE"))' \
+    || die "could not create the note."
+}
+
+# ----------------------------------------------------- find / tags / link ----
+
+cmd_find() {
+  need_db
+  local q="${*:-}"
+  [[ -n "$q" ]] || die "usage: roam find <query>"
+  local esc="${q//\'/\'\'}"
+  sqlite3 -separator $'\t' "$DB" \
+    "select title, file from nodes where lower(title) like lower('%$esc%') order by title;" \
+  | while IFS=$'\t' read -r t f; do
+      printf '%s\n    %s%s%s\n' "$(printf '%s' "$t" | unq)" "$C_DIM" "$(printf '%s' "$f" | unq)" "$C_0"
+    done
+}
+
+cmd_tags() {
+  need_db
+  sqlite3 "$DB" 'select distinct tag from tags order by tag;' | unq
+}
+
+cmd_link() {
+  need_db
+  local from="${1:-}" to="${2:-}"
+  [[ -n "$from" && -n "$to" ]] || die "usage: roam link <from-note> <to-note>"
+  ROAM_FROM="$from" ROAM_TO="$to" el \
+    '(roam/link (getenv "ROAM_FROM") (getenv "ROAM_TO"))' \
+    || exit 1
+}
+
+cmd_edit() {
+  need_db
+  local q="${*:-}"
+  [[ -n "$q" ]] || die "usage: roam edit <query>"
+  local esc="${q//\'/\'\'}"
+  local hits; hits=$(sqlite3 "$DB" \
+    "select file from nodes where lower(title) like lower('%$esc%') limit 5;" | unq)
+  [[ -n "$hits" ]] || die "no note matching '$q'."
+  local n; n=$(printf '%s\n' "$hits" | wc -l | tr -d ' ')
+  (( n == 1 )) || die "'$q' matches $n notes -- be more specific, or use 'roam find'."
+  "$EMACSCLIENT" -n "$hits" 2>/dev/null \
+    || die "could not reach your running Emacs. Is it open?"
+}
+
+# ---------------------------------------------------------- roam doctor -----
+
+cmd_doctor() {
+  local bad=0
+  chk() { # chk <label> <ok?> [detail]
+    if [[ "$2" == ok ]]; then printf '  %s✓%s %s%s\n' "$C_G" "$C_0" "$1" "${3:+ $C_DIM$3$C_0}"
+    else printf '  %s✗%s %s%s\n' "$C_R" "$C_0" "$1" "${3:+ $C_DIM$3$C_0}"; bad=1; fi
+  }
+
+  [[ -x "$EMACS" ]] && chk "Emacs binary" ok "$EMACS" || chk "Emacs binary" no "$EMACS missing"
+  [[ -d "$STRAIGHT" ]] && chk "package directory" ok || chk "package directory" no "$STRAIGHT missing -- run 'doom sync'"
+  # -type d matters: straight also keeps a build-29.4-cache.el file alongside.
+  local others; others=$(find "$HOME/.emacs.d/.local/straight" -maxdepth 1 -type d -name 'build-*' ! -name 'build-29.4' 2>/dev/null)
+  [[ -n "$others" ]] && warn "another build dir exists ($(basename "$others")); init.el may be pinned to the wrong one"
+  [[ -f "$INIT" ]] && chk "init.el" ok || chk "init.el" no "$INIT missing"
+  [[ -f "$LIB" ]] && chk "lib.el" ok || chk "lib.el" no "$LIB missing"
+  [[ -d "$ROAMDIR" ]] && chk "notes folder" ok || chk "notes folder" no "$ROAMDIR missing"
+
+  local probe
+  probe=$(el '(princ (format "%s|%d|%d" (org-version) (length (org-roam-list-files))
+                             (length (seq-filter (lambda (f) (string-match-p "\\.\\(gpg\\|age\\)\\'"'"'" f))
+                                                 (org-roam-list-files)))))' 2>/dev/null)
+  if [[ -n "$probe" ]]; then
+    local ov files gpg; IFS='|' read -r ov files gpg <<<"$probe"
+    [[ "$ov" == 9.7* ]] && chk "org version" ok "$ov" || chk "org version" no "$ov (expected 9.7.x from straight, not the bundled 9.6)"
+    chk "notes visible to org-roam" ok "$files"
+    [[ "$gpg" -eq 0 ]] && chk "encrypted files excluded" ok || chk "encrypted files excluded" no "$gpg leaked -- sync would hang on a passphrase prompt"
+  else
+    chk "Emacs environment loads" no "see the error above"
+  fi
+
+  if [[ -f "$DB" ]]; then
+    local n stale; n=$(db_nodes)
+    stale=$(sqlite3 "$DB" "select count(*) from files where file not like '\"$ROAMDIR%';" 2>/dev/null || echo 0)
+    [[ "$n" -gt 0 ]] && chk "database" ok "$n notes" || chk "database" no "0 notes -- run 'roam sync'"
+    [[ "$stale" -eq 0 ]] && chk "database points at the notes folder" ok || chk "database points at the notes folder" no "$stale foreign rows -- run 'roam sync --full'"
+  else
+    chk "database" no "not created yet -- run 'roam sync'"
+  fi
+
+  local cloud=0
+  if [[ -d "$ROAMDIR" ]] && command -v fd >/dev/null 2>&1; then
+    while IFS= read -r f; do materialized "$f" || cloud=$((cloud+1)); done \
+      < <(fd -e org --type f . "$ROAMDIR" 2>/dev/null)
+    [[ "$cloud" -eq 0 ]] && chk "all notes downloaded" ok \
+      || chk "all notes downloaded" no "$cloud cloud-only -- see 'roam sync' output"
+  fi
+
+  local t
+  for t in fd fzf sqlite3 curl lsof; do
+    command -v "$t" >/dev/null 2>&1 && chk "$t" ok || chk "$t" no "not installed"
+  done
+
+  for p in "$UI_HTTP" "$UI_WS"; do
+    lsof -ti "tcp:$p" >/dev/null 2>&1 \
+      && chk "port $p" no "in use by pid $(lsof -ti "tcp:$p" | tr '\n' ' ')" \
+      || chk "port $p" ok "free"
+  done
+
+  grep -q '(org +roam2)' "$HOME/.config/doom/init.el" 2>/dev/null \
+    && chk "Doom +roam2 flag" ok \
+    || chk "Doom +roam2 flag" no "not set correctly in ~/.config/doom/init.el"
+
+  echo
+  (( bad )) && { info "Some checks failed. Fix the ✗ items above."; return 1; }
+  info "Everything looks good."
+}
+
+# ------------------------------------------------------------- dispatch -----
+
+usage() {
+  cat >&2 <<EOF
+${C_B}roam${C_0} -- org-roam from the shell
+
+  ${C_B}roam ui${C_0}                        open the graph in your browser (Ctrl-C to stop)
+  ${C_B}roam adopt${C_0} [--dry-run]         give every note an ID so it appears in the graph
+  ${C_B}roam sync${C_0} [--full]             update the note database
+  ${C_B}roam add${C_0} <file.org> [title]    move a note into the notes folder and register it
+  ${C_B}roam new${C_0} <title>               create an empty note
+  ${C_B}roam pdf${C_0} <file.pdf> [title]    create a note that links to a PDF
+  ${C_B}roam pdf --find${C_0} <words>        ...searching your PDFs by name instead
+  ${C_B}roam find${C_0} <query>              list notes whose title matches
+  ${C_B}roam tags${C_0}                      list every tag in use
+  ${C_B}roam link${C_0} <from> <to>          add a link from one note to another
+  ${C_B}roam edit${C_0} <query>              open a note in your running Emacs
+  ${C_B}roam doctor${C_0}                    check that everything works
+
+Notes live in:
+  $ROAMDIR
+PDFs are linked where they already are -- never moved or copied.
+EOF
+}
+
+case "${1:-}" in
+  ui)     shift; cmd_ui "$@" ;;
+  sync)   shift; cmd_sync "$@" ;;
+  adopt)  shift; cmd_adopt "$@" ;;
+  add)    shift; cmd_add "$@" ;;
+  new)    shift; cmd_new "$@" ;;
+  pdf)    shift; cmd_pdf "$@" ;;
+  find)   shift; cmd_find "$@" ;;
+  tags)   shift; cmd_tags "$@" ;;
+  link)   shift; cmd_link "$@" ;;
+  edit)   shift; cmd_edit "$@" ;;
+  doctor) shift; cmd_doctor "$@" ;;
+  ''|-h|--help|help) usage ;;
+  *) die "unknown command '$1'. Run 'roam help' to see what's available." ;;
+esac
