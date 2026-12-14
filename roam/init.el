@@ -156,7 +156,44 @@ connection (emacsql-sqlite.el:94).")
    ;; post-command-hook never fires in a daemon with no frame, so follow-mode
    ;; would be dead weight.
    org-roam-ui-follow nil
-   org-roam-ui-update-on-save nil))
+   org-roam-ui-update-on-save nil)
+
+  ;; Make the UI's "Open in Emacs" button do something visible.
+  ;;
+  ;; `org-roam-ui--on-msg-open-node' (org-roam-ui.el:230) calls
+  ;; find-file-noselect + split-window-horizontally, i.e. it opens the note
+  ;; inside whatever Emacs is serving the UI. That is this daemon, which has
+  ;; no frame -- so the note opens into an invisible window and is discarded
+  ;; when the daemon exits. Forward the request to the user's real Emacs.
+  (defun roam/open-node-in-gui (data)
+    "Open the node described by DATA in the user's own Emacs."
+    (let* ((id (alist-get 'id data))
+           (node (ignore-errors (org-roam-node-from-id id))))
+      (if (not node)
+          (message "roam: no node with id %s" id)
+        (let* ((file (org-roam-node-file node))
+               (pos (or (org-roam-node-point node) 1))
+               (line (condition-case nil
+                         (with-temp-buffer
+                           (insert-file-contents file)
+                           (goto-char (min pos (point-max)))
+                           (line-number-at-pos))
+                       (error 1)))
+               (client (or (getenv "ROAM_EMACSCLIENT") "emacsclient"))
+               (server (or (getenv "ROAM_GUI_SERVER") "server")))
+          ;; -n: return immediately instead of waiting for the user to finish.
+          (if (zerop (call-process client nil nil nil
+                                   "-s" server "-n"
+                                   (format "+%d" line) file))
+              ;; Bring the editor forward; the click happened in a browser.
+              (call-process "open" nil nil nil "-a" "Emacs")
+            ;; No server running (Emacs closed, or a different server name):
+            ;; hand the file to the GUI app directly.
+            (message "roam: no Emacs server named %S; falling back to open(1)" server)
+            (call-process "open" nil nil nil "-a" "Emacs" file))))))
+
+  (advice-add 'org-roam-ui--on-msg-open-node
+              :override #'roam/open-node-in-gui))
 
 (provide 'roam-init)
 ;;; init.el ends here

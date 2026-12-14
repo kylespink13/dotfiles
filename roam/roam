@@ -44,7 +44,12 @@ STRAIGHT="$ROAM_STRAIGHT"
 EMACS="$ROAM_EMACS"
 EMACSCLIENT="$(dirname "$EMACS")/emacsclient"
 
-export ROAM_DIR ROAM_PDF_DIR ROAM_DB ROAM_STRAIGHT
+# The UI's "Open in Emacs" button is forwarded from the headless daemon to the
+# Emacs you actually have on screen; init.el needs to know how to reach it.
+: "${ROAM_GUI_SERVER:=server}"
+ROAM_EMACSCLIENT="$EMACSCLIENT"
+
+export ROAM_DIR ROAM_PDF_DIR ROAM_DB ROAM_STRAIGHT ROAM_EMACSCLIENT ROAM_GUI_SERVER
 
 UI_SOCK=roam-ui
 UI_HTTP=35901

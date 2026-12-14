@@ -40,6 +40,12 @@ collides with an Emacs session you already have open.
 
 PDFs are linked where they already live — `roam pdf` never moves or copies one.
 
+The UI's **Open in Emacs** button is rewired to forward the note to the Emacs
+you actually have on screen. Upstream it calls `find-file-noselect` in whichever
+Emacs serves the UI, which here is the headless daemon — so the note would open
+into an invisible window and vanish on exit. Set `ROAM_GUI_SERVER` in `local.sh`
+if your editing session uses a server name other than `server`.
+
 ### Install
 
 ```sh

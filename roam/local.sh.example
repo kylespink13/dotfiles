@@ -24,3 +24,8 @@ ROAM_STRAIGHT="$HOME/.emacs.d/.local/straight/build-29.4"
 # The real Emacs binary. This must be the actual executable, not a shell alias:
 # a common alias is `emacs` -> `emacsclient -c -a emacs`, which has no --batch.
 ROAM_EMACS=/opt/homebrew/bin/emacs
+
+# The server name of the Emacs you edit in. The UI's "Open in Emacs" button
+# forwards notes there, since the daemon serving the UI has no visible frame.
+# "server" is the default that Doom and plain (server-start) both use.
+ROAM_GUI_SERVER=server
