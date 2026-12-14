@@ -29,3 +29,7 @@ ROAM_EMACS=/opt/homebrew/bin/emacs
 # forwards notes there, since the daemon serving the UI has no visible frame.
 # "server" is the default that Doom and plain (server-start) both use.
 ROAM_GUI_SERVER=server
+
+# Theme for the org-roam-ui graph. Any doom-themes name; matching your
+# doom-theme keeps the graph and the editor consistent.
+ROAM_UI_THEME=doom-one

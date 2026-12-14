@@ -47,9 +47,13 @@ EMACSCLIENT="$(dirname "$EMACS")/emacsclient"
 # The UI's "Open in Emacs" button is forwarded from the headless daemon to the
 # Emacs you actually have on screen; init.el needs to know how to reach it.
 : "${ROAM_GUI_SERVER:=server}"
+# The graph's colour palette. Must be a doom-themes name: the frontend needs
+# the full doom palette, not the 12 colours org-roam-ui's docstring lists.
+: "${ROAM_UI_THEME:=doom-one}"
 ROAM_EMACSCLIENT="$EMACSCLIENT"
 
-export ROAM_DIR ROAM_PDF_DIR ROAM_DB ROAM_STRAIGHT ROAM_EMACSCLIENT ROAM_GUI_SERVER
+export ROAM_DIR ROAM_PDF_DIR ROAM_DB ROAM_STRAIGHT ROAM_EMACSCLIENT \
+       ROAM_GUI_SERVER ROAM_UI_THEME
 
 UI_SOCK=roam-ui
 UI_HTTP=35901

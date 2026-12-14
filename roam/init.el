@@ -134,22 +134,43 @@ connection (emacsql-sqlite.el:94).")
 
 ;;; org-roam-ui
 
+;; Theme.
+;;
+;; org-roam-ui's frontend needs the FULL doom palette -- the 25 keys that
+;; `org-roam-ui--update-theme' (org-roam-ui.el:554) takes off the front of
+;; `doom-themes--colors': bg, bg-alt, base0..base8, fg, fg-alt, grey, red,
+;; green, teal, blue, cyan, orange, yellow, magenta, violet, dark-blue,
+;; dark-cyan.  The 12-colour list in the `org-roam-ui-custom-theme' docstring
+;; is NOT sufficient: nodeColor reads one of the missing keys, gets undefined,
+;; and the page dies with "a[...][...] is not a function".
+;;
+;; Loading doom-themes here also makes the graph match the editor, and it
+;; dodges the other trap: the non-doom fallback `org-roam-ui-get-theme'
+;; (org-roam-ui.el:622) evaluates (face-background hl-line-face), and under
+;; `emacs -Q' hl-line.el is never loaded, so that symbol is void.
+(defconst roam/ui-theme-loaded
+  (let ((theme (intern (or (getenv "ROAM_UI_THEME") "doom-one"))))
+    (and (require 'doom-themes nil t)
+         (ignore-errors (load-theme theme t) t)
+         (boundp 'doom-themes--colors)))
+  "Non-nil when a doom theme supplied a complete palette.")
+
 (with-eval-after-load 'org-roam-ui
   (setq
-   ;; `org-roam-ui-get-theme' (org-roam-ui.el:622) evaluates
-   ;; (face-background hl-line-face).  Under `emacs -Q' hl-line.el is neither
-   ;; loaded nor autoloaded, so `hl-line-face' is void and the call is a hard
-   ;; crash.  `org-roam-ui--update-theme' only reaches it when sync-theme is
-   ;; non-nil and doom-themes--colors is unbound -- exactly our situation.
-   ;; Pin an explicit palette instead.
-   org-roam-ui-sync-theme nil
+   org-roam-ui-sync-theme roam/ui-theme-loaded
+   ;; Fallback for machines without doom-themes: a complete 25-key palette,
+   ;; not the abridged 12 the docstring suggests.
    org-roam-ui-custom-theme
-   '((bg      . "#1E2029") (bg-alt  . "#282a36")
-     (fg      . "#f8f8f2") (fg-alt  . "#6272a4")
-     (red     . "#ff5555") (orange  . "#ffb86c")
-     (yellow  . "#f1fa8c") (green   . "#50fa7b")
-     (cyan    . "#8be9fd") (blue    . "#61bfff")
-     (violet  . "#bd93f9") (magenta . "#ff79c6"))
+   (unless roam/ui-theme-loaded
+     '((bg . "#21272e") (bg-alt . "#1B1F23")
+       (base0 . "#10151a") (base1 . "#181A1F") (base2 . "#1B1F23")
+       (base3 . "#262D35") (base4 . "#282C34") (base5 . "#2c313a")
+       (base6 . "#3B4048") (base7 . "#495162") (base8 . "#606F73")
+       (fg . "#f8f8f0") (fg-alt . "#6B717D") (grey . "#737c8c")
+       (red . "#e74c3c") (green . "#53df83") (teal . "#1abc9c")
+       (blue . "#56b5c2") (cyan . "#56b6c2") (orange . "#e67e22")
+       (yellow . "#ECBE7B") (magenta . "#FFB8D1") (violet . "#C5A3FF")
+       (dark-blue . "#2257A0") (dark-cyan . "#2e4a54")))
    ;; The shell opens the browser, but only after polling for readiness.
    ;; Letting Emacs call browse-url here races the HTTP server coming up.
    org-roam-ui-open-on-start nil
@@ -193,7 +214,29 @@ connection (emacsql-sqlite.el:94).")
             (call-process "open" nil nil nil "-a" "Emacs" file))))))
 
   (advice-add 'org-roam-ui--on-msg-open-node
-              :override #'roam/open-node-in-gui))
+              :override #'roam/open-node-in-gui)
+
+  ;; Push the theme on connect.
+  ;;
+  ;; `org-roam-ui--ws-on-open' (org-roam-ui.el:201) sends only "variables" and
+  ;; "graphdata" -- never "theme".  Upstream, the theme is sent exclusively by
+  ;; the interactive `org-roam-ui-sync-theme' command (org-roam-ui.el:718),
+  ;; which nobody runs here because there is no interactive Emacs.  The page
+  ;; therefore falls back to a built-in palette, and if nodeColor looks up a
+  ;; key that palette lacks it throws
+  ;;   TypeError: a[...][...] is not a function
+  ;; and Next.js reports "a client-side exception has occurred".
+  ;;
+  ;; Sending a known-complete palette on every connect makes the colours
+  ;; deterministic instead of depending on the frontend's defaults.
+  (defun roam/send-theme-on-open (&rest _)
+    (ignore-errors
+      (websocket-send-text
+       org-roam-ui-ws-socket
+       (json-encode `((type . "theme")
+                      (data . ,(org-roam-ui--update-theme)))))))
+
+  (advice-add 'org-roam-ui--ws-on-open :after #'roam/send-theme-on-open))
 
 (provide 'roam-init)
 ;;; init.el ends here
