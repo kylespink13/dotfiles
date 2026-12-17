@@ -236,7 +236,16 @@ connection (emacsql-sqlite.el:94).")
        (json-encode `((type . "theme")
                       (data . ,(org-roam-ui--update-theme)))))))
 
-  (advice-add 'org-roam-ui--ws-on-open :after #'roam/send-theme-on-open))
+  ;; Off by default: upstream never sends a theme on connect, and the frontend
+  ;; handles a "theme" message by REPLACING its colour palette
+  ;; (index.js: case "theme": setEmacsTheme(["custom", data])).  The page's
+  ;; highlight-colour table is built over a fixed list of Chakra tokens
+  ;; ("white", "gray.500", "red.500", ...), so a palette that lacks those
+  ;; names makes every lookup resolve to undefined and the graph dies with
+  ;;   TypeError: a[...][...] is not a function   at nodeColor
+  ;; Set ROAM_UI_SEND_THEME=1 to opt in.
+  (when (equal (getenv "ROAM_UI_SEND_THEME") "1")
+    (advice-add 'org-roam-ui--ws-on-open :after #'roam/send-theme-on-open)))
 
 (provide 'roam-init)
 ;;; init.el ends here

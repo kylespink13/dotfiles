@@ -487,12 +487,66 @@ cmd_tags() {
   sqlite3 "$DB" 'select distinct tag from tags order by tag;' | unq
 }
 
+# Shell tab-completion inside quotes leaves literal backslashes ('My\ Drive'),
+# which match nothing. Strip any backslash that escapes a character.
+unescape() { printf '%s' "$1" | sed 's/\\\(.\)/\1/g'; }
+
+# Resolve one argument to a node id, asking interactively when it is ambiguous
+# or absent. ARG may be a title fragment, a full file path, or empty.
+# Echoes the id on stdout; all prompting goes to stderr.
+resolve_node() {
+  local arg="$1" prompt="$2" nodes="$3" line=""
+
+  if [[ -n "$arg" ]]; then
+    local clean; clean=$(unescape "$arg")
+    # An exact file path is unambiguous -- take it without asking.
+    line=$(awk -F'\t' -v f="$clean" '$3 == f {print; exit}' "$nodes")
+    [[ -z "$line" ]] && line=$(awk -F'\t' -v f="${clean%/}" '$3 == f {print; exit}' "$nodes")
+    if [[ -n "$line" ]]; then printf '%s' "${line%%$'\t'*}"; return 0; fi
+    # A path that looks like a path but matched nothing is a mistake worth naming.
+    if [[ "$clean" == /* && -e "$clean" ]]; then
+      printf 'roam: that file is not in the database yet:\n       %s\n' "$clean" >&2
+      printf "       Run 'roam adopt' (or 'roam add' if it lives elsewhere).\n" >&2
+      return 1
+    fi
+  fi
+
+  if [[ -t 0 && -t 2 ]] && command -v fzf >/dev/null 2>&1; then
+    # --select-1 means an unambiguous query still needs no interaction.
+    line=$(fzf --query="$(unescape "${arg:-}")" --select-1 --exit-0 \
+               --height=40% --reverse --delimiter='\t' --with-nth=2 \
+               --prompt="$prompt > " <"$nodes")
+    [[ -n "$line" ]] || { printf 'roam: nothing selected.\n' >&2; return 1; }
+    printf '%s' "${line%%$'\t'*}"; return 0
+  fi
+
+  # No terminal (piped, scripted): fall back to a plain substring match.
+  [[ -n "$arg" ]] || { printf 'roam: need a note name when not running interactively.\n' >&2; return 1; }
+  local hits; hits=$(awk -F'\t' -v q="$(unescape "$arg" | tr '[:upper:]' '[:lower:]')" \
+    'index(tolower($2), q) {print}' "$nodes")
+  local n; n=$(printf '%s' "$hits" | grep -c . || true)
+  if [[ "$n" -eq 0 ]]; then
+    printf "roam: no note matching '%s'\n" "$arg" >&2; return 1
+  elif [[ "$n" -gt 1 ]]; then
+    printf "roam: '%s' matches %s notes:\n" "$arg" "$n" >&2
+    printf '%s\n' "$hits" | cut -f2 | sed 's/^/       /' >&2
+    return 1
+  fi
+  printf '%s' "${hits%%$'\t'*}"
+}
+
 cmd_link() {
   need_db
-  local from="${1:-}" to="${2:-}"
-  [[ -n "$from" && -n "$to" ]] || die "usage: roam link <from-note> <to-note>"
-  ROAM_FROM="$from" ROAM_TO="$to" el \
-    '(roam/link (getenv "ROAM_FROM") (getenv "ROAM_TO"))' \
+  local nodes="$STATE/nodes.tsv"
+  el '(roam/list-nodes)' >"$nodes" || die "could not read the note list."
+  [[ -s "$nodes" ]] || die "there are no notes in the database yet -- run 'roam adopt'."
+
+  local from to
+  from=$(resolve_node "${1:-}" "Link FROM" "$nodes") || exit 1
+  to=$(resolve_node "${2:-}" "Link TO"   "$nodes") || exit 1
+
+  ROAM_FROM_ID="$from" ROAM_TO_ID="$to" el \
+    '(roam/link-by-id (roam/env "ROAM_FROM_ID") (roam/env "ROAM_TO_ID"))' \
     || exit 1
 }
 
@@ -593,7 +647,8 @@ ${C_B}roam${C_0} -- org-roam from the shell
   ${C_B}roam pdf --find${C_0} <words>        ...searching your PDFs by name instead
   ${C_B}roam find${C_0} <query>              list notes whose title matches
   ${C_B}roam tags${C_0}                      list every tag in use
-  ${C_B}roam link${C_0} <from> <to>          add a link from one note to another
+  ${C_B}roam link${C_0} [from] [to]          add a link from one note to another
+                                 (run with no arguments to pick from a list)
   ${C_B}roam edit${C_0} <query>              open a note in your running Emacs
   ${C_B}roam doctor${C_0}                    check that everything works
 

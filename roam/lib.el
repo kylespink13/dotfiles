@@ -245,6 +245,42 @@ PDF is never moved or copied.  Prints the new note's path."
                query (length rows)
                (mapconcat (lambda (r) (concat "  " (nth 1 r))) rows "\n"))))))
 
+(defun roam/list-nodes ()
+  "Print every node as ID<TAB>TITLE<TAB>FILE.
+Done here rather than with sqlite3 because emacsql stores strings prin1'd,
+so a shell client would have to unpick the quoting itself."
+  (dolist (r (org-roam-db-query [:select [id title file] :from nodes]))
+    (princ (format "%s\t%s\t%s\n"
+                   (nth 0 r)
+                   (replace-regexp-in-string "[\t\n]" " " (or (nth 1 r) ""))
+                   (nth 2 r)))))
+
+(defun roam/link-by-id (from-id to-id)
+  "Append a link to TO-ID at the end of the note holding FROM-ID."
+  (when (string= from-id to-id)
+    (error "roam: cannot link a note to itself"))
+  (let* ((src (car (org-roam-db-query
+                    [:select [id title file] :from nodes :where (= id $s1)] from-id)))
+         (dst (car (org-roam-db-query
+                    [:select [id title file] :from nodes :where (= id $s1)] to-id))))
+    (unless src (error "roam: no note with id %s" from-id))
+    (unless dst (error "roam: no note with id %s" to-id))
+    (let ((file (nth 2 src)))
+      (roam/assert-plain file)
+      (let ((buf (find-file-noselect file t)))
+        (unwind-protect
+            (with-current-buffer buf
+              (org-with-wide-buffer
+               (goto-char (point-max))
+               (unless (bolp) (insert "\n"))
+               (insert (format "* [[id:%s][%s]]\n" (nth 0 dst) (nth 1 dst))))
+              (let ((before-save-hook nil) (after-save-hook nil))
+                (save-buffer)))
+          (kill-buffer buf)))
+      (org-roam-db-update-file file)
+      (roam/out "linked  %s" (nth 1 src))
+      (roam/out "     ->  %s" (nth 1 dst)))))
+
 (defun roam/link (from to)
   "Append a link to node TO at the end of node FROM.  Both are title queries."
   (let* ((src (roam/node-by-title from))

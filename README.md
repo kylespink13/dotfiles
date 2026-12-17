@@ -28,7 +28,8 @@ roam pdf <file.pdf> [title]    create a note that links to a PDF
 roam pdf --find <words>        ...searching your PDFs by name instead
 roam find <query>              list notes whose title matches
 roam tags                      list every tag in use
-roam link <from> <to>          add a link from one note to another
+roam link [from] [to]          add a link from one note to another
+                               (no arguments: pick both from a list)
 roam edit <query>              open a note in your running Emacs
 roam doctor                    check that everything works
 ```
