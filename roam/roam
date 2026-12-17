@@ -195,21 +195,33 @@ ui_stop() {
   info "stopped."
 }
 
-# org-roam-ui keeps its settings in the browser's localStorage, and merges the
-# saved copy OVER its defaults.  One bad colour there is fatal and permanent:
-# nodeColor does
+# org-roam-ui stores its settings in the browser's localStorage and merges the
+# saved copy OVER its defaults, so one bad colour there is permanent and no
+# amount of restarting, reindexing or reloading clears it. The colours are
+# looked up in a table keyed by a fixed list of Chakra names:
 #     highlightColors[nodeColour][visuals.backgroundColor](alpha)
-# with no guard, and that table is keyed by a fixed list of Chakra names. If
-# backgroundColor is "" or anything off that list the lookup yields undefined,
-# every frame throws, and the page shows only "a client-side exception has
-# occurred".  Nothing server-side can clear it, so inject a guard that repairs
-# the saved value before the app boots. Idempotent; re-applied after upgrades.
-ui_patch_index() {
-  local index="$STRAIGHT/org-roam-ui/out/index.html"
+# backgroundColor is indexed with no guard at all (7 call sites), so "" or any
+# unknown name makes every animation frame throw and the page shows only
+# "a client-side exception has occurred".
+#
+# Install a guard that repairs such a value before the app boots, plus a
+# diagnostics page at /roam-diag.html. Re-applied on every start, because a
+# `doom sync` replaces the package's files.
+ui_install_assets() {
+  local out="$STRAIGHT/org-roam-ui/out"
+  local index="$out/index.html" orig="$out/index.html.roam-orig"
+  [[ -d "$out" ]] || return 0
+
+  # Keep the diagnostics page available; it is the escape hatch if the guard
+  # ever fails to cover something.
+  [[ -f "$CONF/diag.html" ]] && cp -f "$CONF/diag.html" "$out/roam-diag.html" 2>/dev/null
+
   [[ -f "$index" ]] || return 0
-  grep -q 'roam-sanitize' "$index" && return 0
-  cp "$index" "$index.roam-orig" 2>/dev/null
-  python3 - "$index" <<'PY'
+  # Always rebuild from the pristine copy so an older guard is replaced rather
+  # than stacked on top of.
+  if [[ -f "$orig" ]]; then cp -f "$orig" "$index"; else cp -f "$index" "$orig"; fi
+
+  python3 - "$index" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1]); s = p.read_text()
 guard = """<script id="roam-sanitize">
@@ -217,26 +229,43 @@ guard = """<script id="roam-sanitize">
 var W=["red.500","orange.500","yellow.500","green.500","cyan.500","blue.500",
 "pink.500","purple.500","white","gray.100","gray.200","gray.300","gray.400",
 "gray.500","gray.600","gray.700","gray.800","gray.900","black"];
-var v=JSON.parse(localStorage.getItem("visuals")||"null");
-if(v&&typeof v==="object"){var d=false;
-if(W.indexOf(v.backgroundColor)<0){v.backgroundColor="gray.900";d=true;}
-if(!Array.isArray(v.nodeColorScheme)||!v.nodeColorScheme.length||
-   v.nodeColorScheme.some(function(c){return W.indexOf(c)<0;})){
-  v.nodeColorScheme=["red.500","gray.600","yellow.500","green.500","cyan.500",
-                     "blue.500","pink.500","purple.500","orange.500"];d=true;}
-if(d){localStorage.setItem("visuals",JSON.stringify(v));
-console.warn("[roam] repaired an invalid saved colour in localStorage");}}
+var DEF=["red.500","gray.600","yellow.500","green.500","cyan.500","blue.500",
+"pink.500","purple.500","orange.500"];
+// Used as an index with no truthiness check -- must always be a valid name.
+var REQ=["backgroundColor"];
+// Used as an index only when truthy -- "" is fine, a bogus name is not.
+var OPT=["nodeHighlight","linkHighlight","linkColorScheme","citeNodeColor",
+"refNodeColor","citeLinkColor","refLinkColor","citeLinkHighlightColor",
+"refLinkHighlightColor","emacsNodeColor","labelTextColor",
+"labelBackgroundColor","arrowsColor"];
+var d=false,v=null;
+try{v=JSON.parse(localStorage.getItem("visuals")||"null");}catch(e){}
+if(v&&typeof v==="object"&&!Array.isArray(v)){
+REQ.forEach(function(k){if(W.indexOf(v[k])<0){v[k]="gray.900";d=true;}});
+OPT.forEach(function(k){if(k in v&&v[k]&&W.indexOf(v[k])<0){delete v[k];d=true;}});
+// Only touch nodeColorScheme if it is actually stored; absent means the app
+// is using its own default, which is already valid.
+if("nodeColorScheme" in v&&(!Array.isArray(v.nodeColorScheme)||
+   !v.nodeColorScheme.length||
+   v.nodeColorScheme.some(function(c){return W.indexOf(c)<0;}))){
+  v.nodeColorScheme=DEF;d=true;}
+if(d){localStorage.setItem("visuals",JSON.stringify(v));}}
+var t=null;
+try{t=JSON.parse(localStorage.getItem("tagCols")||"null");}catch(e){}
+if(t&&typeof t==="object"){var td=false;
+Object.keys(t).forEach(function(k){if(t[k]&&W.indexOf(t[k])<0){delete t[k];td=true;}});
+if(td){localStorage.setItem("tagCols",JSON.stringify(t));d=true;}}
+if(d){console.warn("[roam] repaired invalid saved colours; see /roam-diag.html");}
 }catch(e){}})();
 </script>"""
 assert "<head>" in s, "unexpected index.html shape"
 p.write_text(s.replace("<head>", "<head>" + guard, 1))
-print("patched")
-PY
+PYEOF
 }
 
 cmd_ui() {
   need curl; need lsof
-  ui_patch_index
+  ui_install_assets
   local open_browser=1
   [[ "${1:-}" == "--no-browser" ]] && open_browser=0
 

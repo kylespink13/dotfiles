@@ -1,0 +1,111 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>roam diagnostics</title>
+<style>
+  body { background:#1a1d23; color:#e6e6e6; font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; padding:2rem; max-width:60rem; margin:0 auto; }
+  h1 { font-size:1.1rem; color:#8be9fd; }
+  h2 { font-size:.95rem; color:#ffb86c; margin-top:1.6rem; }
+  pre { background:#12151a; padding:1rem; border-radius:6px; overflow-x:auto; white-space:pre-wrap; word-break:break-all; }
+  .ok   { color:#50fa7b; } .bad { color:#ff5555; } .warn { color:#f1fa8c; }
+  button { font:inherit; background:#3b4048; color:#e6e6e6; border:0; padding:.6rem 1rem; border-radius:6px; cursor:pointer; margin-right:.6rem; }
+  button:hover { background:#495162; }
+</style>
+<h1>org-roam-ui diagnostics</h1>
+<p>Served from the same origin as the graph, so it can see the saved settings.</p>
+
+<h2>Verdict</h2>
+<pre id="verdict">checking…</pre>
+
+<h2>Saved settings (localStorage)</h2>
+<pre id="dump">…</pre>
+
+<h2>Actions</h2>
+<p>
+  <button onclick="fixBackground()">Fix background colour</button>
+  <button onclick="resetVisuals()">Reset colour settings only</button>
+  <button onclick="clearAll()">Clear everything</button>
+  <button onclick="location.href='/'">Back to the graph</button>
+</p>
+
+<script>
+// The fixed palette the app builds its highlight-colour table from.
+// Taken from the bundle (index-*.js, variable W).
+var W = ["red.500","orange.500","yellow.500","green.500","cyan.500","blue.500",
+         "pink.500","purple.500","white","gray.100","gray.200","gray.300",
+         "gray.400","gray.500","gray.600","gray.700","gray.800","gray.900","black"];
+
+// Every visuals key that is used as an index into that table.
+var COLOR_KEYS = ["backgroundColor","nodeHighlight","linkHighlight","emacsNodeColor",
+                  "labelTextColor","labelBackgroundColor","citeNodeColor",
+                  "refNodeColor","citeLinkColor","refLinkColor","linkColorScheme",
+                  "citeLinkHighlightColor","refLinkHighlightColor"];
+
+function read(k){ try { return JSON.parse(localStorage.getItem(k)); } catch(e){ return localStorage.getItem(k); } }
+
+function check(){
+  var out = [], bad = [];
+  var v = read("visuals");
+  if (!v) {
+    out.push("visuals: not saved — the app is using its built-in defaults.");
+  } else {
+    // backgroundColor is special: every other colour key is only used behind a
+    // truthiness check, but backgroundColor is indexed unconditionally for any
+    // node that is not currently highlighted --
+    //   highlightColors[nodeColour][visuals.backgroundColor](alpha)
+    // so "" is just as fatal there as a bogus name.
+    if ("backgroundColor" in v && W.indexOf(v.backgroundColor) < 0) {
+      bad.push('backgroundColor = ' + JSON.stringify(v.backgroundColor)
+               + (v.backgroundColor === "" ? '   <-- empty, and it must not be' : ''));
+    }
+    COLOR_KEYS.forEach(function(k){
+      if (k === "backgroundColor" || !(k in v)) return;
+      var val = v[k];
+      if (val === "" || val === null || val === undefined) return; // guarded by truthiness
+      if (W.indexOf(val) < 0) bad.push(k + " = " + JSON.stringify(val));
+    });
+    var ncs = v.nodeColorScheme;
+    if (Array.isArray(ncs)) {
+      ncs.forEach(function(c){ if (W.indexOf(c) < 0) bad.push("nodeColorScheme entry = " + JSON.stringify(c)); });
+    } else if (ncs !== undefined) {
+      bad.push("nodeColorScheme is not an array: " + JSON.stringify(ncs));
+    }
+  }
+  var tc = read("tagCols");
+  if (tc && typeof tc === "object") {
+    Object.keys(tc).forEach(function(t){
+      if (tc[t] && W.indexOf(tc[t]) < 0) bad.push("tag colour for '" + t + "' = " + JSON.stringify(tc[t]));
+    });
+  }
+
+  var el = document.getElementById("verdict");
+  if (bad.length) {
+    el.innerHTML = '<span class="bad">FOUND IT — these saved colours are not in the palette:</span>\n\n  '
+      + bad.map(function(s){return s;}).join("\n  ")
+      + '\n\nClick "Reset colour settings only" below, then go back to the graph.';
+  } else {
+    el.innerHTML = '<span class="ok">No invalid colour found in saved settings.</span>\n'
+      + (v ? "" : "(nothing was saved at all)")
+      + '\n\nSo the crash is coming from somewhere else. Copy the block below and send it over.';
+  }
+
+  var all = {};
+  Object.keys(localStorage).forEach(function(k){ all[k] = read(k); });
+  document.getElementById("dump").textContent =
+    Object.keys(all).length ? JSON.stringify(all, null, 2) : "(localStorage is empty)";
+}
+
+// Targeted repair: put backgroundColor back to a name the palette knows,
+// leaving every other preference alone. gray.900 suits a dark theme; the
+// stock default is "white".
+function fixBackground(){
+  var v = read("visuals") || {};
+  v.backgroundColor = "gray.900";
+  localStorage.setItem("visuals", JSON.stringify(v));
+  check();
+  alert('backgroundColor set to "gray.900". Go back to the graph.');
+}
+
+function resetVisuals(){ localStorage.removeItem("visuals"); localStorage.removeItem("tagCols"); check(); alert("Colour settings reset. Go back to the graph."); }
+function clearAll(){ localStorage.clear(); check(); alert("Everything cleared. Go back to the graph."); }
+check();
+</script>

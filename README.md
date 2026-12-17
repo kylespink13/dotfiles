@@ -62,6 +62,27 @@ roam doctor
 it is deliberately not tracked here. The `roam` script sources it and exports
 the values; `init.el` reads them from the environment.
 
+### If the graph shows "a client-side exception has occurred"
+
+The settings live in the browser's `localStorage`, and org-roam-ui merges the
+saved copy *over* its defaults — so one bad colour is permanent, and nothing
+server-side can clear it. The colour lookup
+
+    highlightColors[nodeColour][visuals.backgroundColor](alpha)
+
+is unguarded, so `""` or an unknown name makes every frame throw.
+
+`roam ui` injects a guard that repairs such values before the app loads, so
+this should fix itself. If it ever does not:
+
+1. Open **http://localhost:35901/roam-diag.html** — it reports which saved
+   colour is invalid and offers a one-click fix.
+2. Failing that, the same page can reset the colour settings or clear
+   everything.
+
+That page is installed automatically on every `roam ui`, as is the guard,
+because `doom sync` replaces the package's files.
+
 ### Notes
 
 - org-roam only creates a *node* for a file that has a file-level `:ID:`. A
