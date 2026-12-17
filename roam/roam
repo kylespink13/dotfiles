@@ -163,6 +163,11 @@ need_db() {
 
 # --------------------------------------------------------------- roam ui ----
 
+# Who is LISTENING on a port. -sTCP:LISTEN matters: a browser tab holding an
+# open connection to the graph shows up under a bare `lsof -i tcp:PORT`, which
+# would otherwise make every restart look like a port clash.
+port_listener() { lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null; }
+
 ui_alive() { "$EMACSCLIENT" -s "$UI_SOCK" --eval t >/dev/null 2>&1; }
 ui_pid()   { "$EMACSCLIENT" -s "$UI_SOCK" --eval '(emacs-pid)' 2>/dev/null | tr -d '\r"'; }
 ui_sockdir() { printf '%semacs%s' "${TMPDIR:-/tmp/}" "$(id -u)"; }
@@ -190,8 +195,48 @@ ui_stop() {
   info "stopped."
 }
 
+# org-roam-ui keeps its settings in the browser's localStorage, and merges the
+# saved copy OVER its defaults.  One bad colour there is fatal and permanent:
+# nodeColor does
+#     highlightColors[nodeColour][visuals.backgroundColor](alpha)
+# with no guard, and that table is keyed by a fixed list of Chakra names. If
+# backgroundColor is "" or anything off that list the lookup yields undefined,
+# every frame throws, and the page shows only "a client-side exception has
+# occurred".  Nothing server-side can clear it, so inject a guard that repairs
+# the saved value before the app boots. Idempotent; re-applied after upgrades.
+ui_patch_index() {
+  local index="$STRAIGHT/org-roam-ui/out/index.html"
+  [[ -f "$index" ]] || return 0
+  grep -q 'roam-sanitize' "$index" && return 0
+  cp "$index" "$index.roam-orig" 2>/dev/null
+  python3 - "$index" <<'PY'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1]); s = p.read_text()
+guard = """<script id="roam-sanitize">
+(function(){try{
+var W=["red.500","orange.500","yellow.500","green.500","cyan.500","blue.500",
+"pink.500","purple.500","white","gray.100","gray.200","gray.300","gray.400",
+"gray.500","gray.600","gray.700","gray.800","gray.900","black"];
+var v=JSON.parse(localStorage.getItem("visuals")||"null");
+if(v&&typeof v==="object"){var d=false;
+if(W.indexOf(v.backgroundColor)<0){v.backgroundColor="gray.900";d=true;}
+if(!Array.isArray(v.nodeColorScheme)||!v.nodeColorScheme.length||
+   v.nodeColorScheme.some(function(c){return W.indexOf(c)<0;})){
+  v.nodeColorScheme=["red.500","gray.600","yellow.500","green.500","cyan.500",
+                     "blue.500","pink.500","purple.500","orange.500"];d=true;}
+if(d){localStorage.setItem("visuals",JSON.stringify(v));
+console.warn("[roam] repaired an invalid saved colour in localStorage");}}
+}catch(e){}})();
+</script>"""
+assert "<head>" in s, "unexpected index.html shape"
+p.write_text(s.replace("<head>", "<head>" + guard, 1))
+print("patched")
+PY
+}
+
 cmd_ui() {
   need curl; need lsof
+  ui_patch_index
   local open_browser=1
   [[ "${1:-}" == "--no-browser" ]] && open_browser=0
 
@@ -209,8 +254,8 @@ cmd_ui() {
 
   local p
   for p in "$UI_HTTP" "$UI_WS"; do
-    if lsof -ti "tcp:$p" >/dev/null 2>&1; then
-      die "port $p is already in use by pid $(lsof -ti "tcp:$p" | tr '\n' ' ').
+    if [[ -n "$(port_listener "$p")" ]]; then
+      die "port $p is already in use by pid $(port_listener "$p" | tr '\n' ' ').
      org-roam-ui hardcodes ports $UI_HTTP and $UI_WS, so only one graph can run
      at a time.  If it is open inside your Emacs window, turn it off there
      with  M-x org-roam-ui-mode  and try again."
@@ -246,7 +291,7 @@ cmd_ui() {
   local ready=0
   for i in $(seq 1 60); do
     if curl -sf -o /dev/null "http://127.0.0.1:$UI_HTTP/" \
-       && lsof -ti "tcp:$UI_WS" >/dev/null 2>&1; then ready=1; break; fi
+       && [[ -n "$(port_listener "$UI_WS")" ]]; then ready=1; break; fi
     sleep 0.25
   done
   (( ready )) || die "the server did not come up. See $STATE/ui.log"
@@ -618,8 +663,8 @@ cmd_doctor() {
   done
 
   for p in "$UI_HTTP" "$UI_WS"; do
-    lsof -ti "tcp:$p" >/dev/null 2>&1 \
-      && chk "port $p" no "in use by pid $(lsof -ti "tcp:$p" | tr '\n' ' ')" \
+    [[ -n "$(port_listener "$p")" ]] \
+      && chk "port $p" no "in use by pid $(port_listener "$p" | tr '\n' ' ')" \
       || chk "port $p" ok "free"
   done
 
