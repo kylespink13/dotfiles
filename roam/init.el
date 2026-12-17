@@ -216,6 +216,21 @@ connection (emacsql-sqlite.el:94).")
   (advice-add 'org-roam-ui--on-msg-open-node
               :override #'roam/open-node-in-gui)
 
+  ;; Forbid caching of the served assets.
+  ;;
+  ;; simple-httpd sends Last-Modified and an ETag but no Cache-Control, so a
+  ;; browser is free to apply heuristic freshness and serve index.html from
+  ;; cache WITHOUT revalidating.  That silently defeats any edit to the page
+  ;; (such as the sanitising guard `roam ui' injects), and makes "reload" and
+  ;; "hard reload" behave differently for no visible reason.
+  (defun roam/no-store-headers (args)
+    (if (> (length args) 2)
+        (append (seq-take args 3)
+                (list :Cache-Control "no-store, must-revalidate")
+                (seq-drop args 3))
+      args))
+  (advice-add 'httpd-send-header :filter-args #'roam/no-store-headers)
+
   ;; Push the theme on connect.
   ;;
   ;; `org-roam-ui--ws-on-open' (org-roam-ui.el:201) sends only "variables" and
